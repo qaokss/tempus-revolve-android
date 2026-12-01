@@ -1,0 +1,316 @@
+package com.tempusrevolve.app
+
+import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Bundle
+import android.provider.Settings
+import android.util.Log
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.lifecycleScope
+import com.google.ar.core.ArCoreApk
+import com.google.ar.core.exceptions.CameraNotAvailableException
+import com.google.ar.core.exceptions.UnavailableApkTooOldException
+import com.google.ar.core.exceptions.UnavailableArcoreNotInstalledException
+import com.google.ar.core.exceptions.UnavailableDeviceNotCompatibleException
+import com.google.ar.core.exceptions.UnavailableSdkTooOldException
+import com.google.ar.core.exceptions.UnavailableUserDeclinedInstallationException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    private var screen by mutableStateOf(Screen.Card)
+    private var sceneAttempt by mutableIntStateOf(0)
+    private var checkGeneration = 0
+    private var readyForInstall = false
+    private var resumed = false
+    private var requestedInstall = false
+    private var askedForCamera = false
+    private val diagnostics by lazy { ArDiagnostics.get(applicationContext) }
+    private var reportOpen by mutableStateOf(false)
+    private var reportNote by mutableStateOf("")
+    private var reportSaving by mutableStateOf(false)
+
+    private val cameraPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        diagnostics.record("camera_permission granted=$granted")
+        if (screen == Screen.Camera && granted) checkArSupport()
+    }
+
+    private val reportDocument = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri == null) {
+            reportSaving = false
+        } else {
+            lifecycleScope.launch {
+                try {
+                    diagnostics.export(uri, reportNote)
+                    reportNote = ""
+                    reportOpen = false
+                    Toast.makeText(this@MainActivity, R.string.report_saved, Toast.LENGTH_LONG).show()
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    Toast.makeText(this@MainActivity, R.string.report_save_failed, Toast.LENGTH_LONG).show()
+                } finally {
+                    reportSaving = false
+                }
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        requestedInstall = savedInstanceState?.getBoolean("requestedInstall") == true
+        askedForCamera = savedInstanceState?.getBoolean("askedForCamera") == true
+        reportOpen = savedInstanceState?.getBoolean("reportOpen") == true
+        reportNote = savedInstanceState?.getString("reportNote").orEmpty()
+        diagnostics.record("app_started")
+        screen = if (requestedInstall) Screen.Installing else Screen.Card
+        enableEdgeToEdge()
+        setContent {
+            MaterialTheme(colorScheme = lightColorScheme(
+                primary = Color(0xFF254D40),
+                onPrimary = Color.White,
+                surface = Color(0xFFF8F3E9),
+                onSurface = Color(0xFF212F28),
+                onSurfaceVariant = Color(0xFF4F5D52)
+            )) {
+                BackHandler(enabled = screen != Screen.Card, onBack = ::openCard)
+                Surface(Modifier.fillMaxSize()) {
+                    when (screen) {
+                        Screen.Card -> TheatreCard(onOpenAr = ::checkArSupport, onReport = ::openReport)
+                        Screen.Ar -> key(sceneAttempt) {
+                            TheatreArScene(
+                                onError = ::handleArError,
+                                onRestart = {
+                                    diagnostics.record("ar_restart_requested")
+                                    sceneAttempt++
+                                },
+                                onBack = ::openCard,
+                                diagnostics = diagnostics,
+                                onReport = ::openReport
+                            )
+                        }
+                        else -> Box(
+                            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                                Text(stringResource(R.string.open_ar), style = MaterialTheme.typography.headlineSmall)
+                                Text(stringResource(screen.message), style = MaterialTheme.typography.bodyLarge)
+                                when (screen) {
+                                    Screen.Camera -> Button(onClick = ::requestCamera) {
+                                        Text(stringResource(R.string.allow_camera))
+                                    }
+                                    Screen.CheckFailed, Screen.InstallFailed, Screen.CameraUnavailable,
+                                    Screen.NoCameraFrames, Screen.ArFailed -> Button(onClick = ::retry) {
+                                        Text(stringResource(R.string.retry))
+                                    }
+                                    else -> Unit
+                                }
+                                TextButton(onClick = ::openCard) { Text(stringResource(R.string.back_to_card)) }
+                                TextButton(onClick = ::openReport) { Text(stringResource(R.string.ar_report)) }
+                            }
+                        }
+                    }
+                }
+                if (reportOpen) {
+                    AlertDialog(
+                        onDismissRequest = { if (!reportSaving) reportOpen = false },
+                        title = { Text(stringResource(R.string.ar_report)) },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text(stringResource(R.string.report_description))
+                                OutlinedTextField(
+                                    value = reportNote,
+                                    onValueChange = { reportNote = it.take(600) },
+                                    label = { Text(stringResource(R.string.report_note)) },
+                                    enabled = !reportSaving,
+                                    maxLines = 4
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = ::saveReport, enabled = !reportSaving) {
+                                Text(stringResource(R.string.report_save))
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { reportOpen = false }, enabled = !reportSaving) {
+                                Text(stringResource(R.string.report_close))
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onPostResume() {
+        super.onPostResume()
+        resumed = true
+        when (screen) {
+            Screen.Installing -> requestArInstall()
+            Screen.Checking -> if (readyForInstall) requestArInstall()
+            Screen.Camera -> if (hasCameraPermission()) checkArSupport()
+            Screen.Ar -> if (!hasCameraPermission()) screen = Screen.Camera
+            else -> Unit
+        }
+    }
+
+    override fun onPause() {
+        resumed = false
+        super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("requestedInstall", requestedInstall)
+        outState.putBoolean("askedForCamera", askedForCamera)
+        outState.putBoolean("reportOpen", reportOpen)
+        outState.putString("reportNote", reportNote)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun openCard() {
+        diagnostics.record("return_to_card from=${screen.name}")
+        checkGeneration++
+        readyForInstall = false
+        requestedInstall = false
+        screen = Screen.Card
+    }
+
+    private fun openReport() {
+        diagnostics.record("report_opened screen=${screen.name}")
+        reportOpen = true
+    }
+
+    private fun saveReport() {
+        diagnostics.record("report_save_requested")
+        reportSaving = true
+        try {
+            reportDocument.launch("tempus-ar-${System.currentTimeMillis()}.txt")
+        } catch (_: ActivityNotFoundException) {
+            reportSaving = false
+            Toast.makeText(this, R.string.report_save_failed, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun checkArSupport() {
+        if (screen == Screen.Checking) return
+        val generation = ++checkGeneration
+        diagnostics.record("ar_requested")
+        readyForInstall = false
+        screen = Screen.Checking
+        ArCoreApk.getInstance().checkAvailabilityAsync(applicationContext) { availability ->
+            if (isFinishing || isDestroyed || generation != checkGeneration) return@checkAvailabilityAsync
+            diagnostics.record("arcore_availability status=$availability camera_granted=${hasCameraPermission()}")
+            when {
+                availability == ArCoreApk.Availability.UNSUPPORTED_DEVICE_NOT_CAPABLE -> screen = Screen.Unsupported
+                !availability.isSupported -> screen = Screen.CheckFailed
+                !hasCameraPermission() -> screen = Screen.Camera
+                resumed -> requestArInstall()
+                else -> readyForInstall = true
+            }
+        }
+    }
+
+    private fun requestArInstall() {
+        readyForInstall = false
+        try {
+            screen = when (ArCoreApk.getInstance().requestInstall(this, !requestedInstall)) {
+                ArCoreApk.InstallStatus.INSTALLED -> {
+                    requestedInstall = false
+                    Screen.Ar
+                }
+                ArCoreApk.InstallStatus.INSTALL_REQUESTED -> {
+                    requestedInstall = true
+                    Screen.Installing
+                }
+            }
+        } catch (error: Exception) {
+            handleArError(error)
+        }
+    }
+
+    private fun retry() {
+        requestedInstall = false
+        checkArSupport()
+    }
+
+    private fun hasCameraPermission() =
+        checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    private fun requestCamera() {
+        if (askedForCamera && !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)) {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        } else {
+            askedForCamera = true
+            cameraPermission.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun handleArError(error: Exception) {
+        if (screen == Screen.Card) return
+        Log.w("TempusRevolve", "AR session failed", error)
+        diagnostics.record("ar_error type=${error.javaClass.simpleName}")
+        screen = when (error) {
+            is SecurityException -> Screen.Camera
+            is UnavailableDeviceNotCompatibleException, is UnavailableSdkTooOldException -> Screen.Unsupported
+            is UnavailableArcoreNotInstalledException, is UnavailableApkTooOldException,
+            is UnavailableUserDeclinedInstallationException -> Screen.InstallFailed
+            is CameraNotAvailableException -> Screen.CameraUnavailable
+            is CameraFramesTimeout -> Screen.NoCameraFrames
+            else -> Screen.ArFailed
+        }
+    }
+}
+
+private enum class Screen(@StringRes val message: Int) {
+    Card(R.string.theatre_name),
+    Checking(R.string.checking),
+    Installing(R.string.installing),
+    Camera(R.string.camera_permission),
+    Unsupported(R.string.unsupported),
+    CheckFailed(R.string.check_failed),
+    InstallFailed(R.string.install_failed),
+    CameraUnavailable(R.string.camera_unavailable),
+    NoCameraFrames(R.string.no_camera_frames),
+    ArFailed(R.string.ar_failed),
+    Ar(R.string.starting)
+}
